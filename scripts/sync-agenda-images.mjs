@@ -2,7 +2,7 @@ import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agendaEvents } from '../data/agenda.js';
+import { agendaEvents, agendaArchive } from '../data/agenda.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sourceDirectory = path.join(root, 'AGENDA');
@@ -37,7 +37,8 @@ function imageOrder(name) {
 }
 
 const eventsByName = new Map();
-for (const event of agendaEvents) {
+const allEvents = [...agendaEvents, ...agendaArchive];
+for (const event of allEvents) {
   const key = normalizeName(event.title);
   const matches = eventsByName.get(key) || [];
   matches.push(event);
@@ -45,10 +46,15 @@ for (const event of agendaEvents) {
 }
 
 const imagesByEvent = new Map();
+const archivedImagesByEvent = new Map();
 const ambiguousFiles = [];
 const unassignedFiles = [];
 const duplicateFiles = [];
 const manualReview = [];
+const manualAssociations = [];
+const manualImageAssignments = new Map([
+  ['XVII Ruta de la Tapa.jfif', 'arjona-2026-ruta-tapa']
+]);
 const altDescriptions = {
   'Fotografía pendiente.jpeg': 'Imagen provisional que indica que el evento todavía no tiene una fotografía específica.',
   'Aproximación al poeta ¿Y si estoy Lorca.jpeg': 'Folleto de la Ruta Literaria Juan Eslava Galán, con una imagen del escritor y libros sobre Arjona.',
@@ -86,7 +92,10 @@ for (const filenames of hashes.values()) {
   if (filenames.length > 1) duplicateFiles.push(filenames);
 }
 for (const filename of imageFiles) {
-  const candidates = eventsByName.get(normalizeName(filename)) || [];
+  const manualEventId = manualImageAssignments.get(filename);
+  const candidates = manualEventId
+    ? allEvents.filter((event) => event.id === manualEventId)
+    : eventsByName.get(normalizeName(filename)) || [];
   if (candidates.length === 0) {
     if (filename !== pendingFilename) unassignedFiles.push(filename);
     continue;
@@ -96,9 +105,11 @@ for (const filename of imageFiles) {
     continue;
   }
   const event = candidates[0];
-  const files = imagesByEvent.get(event.id) || [];
+  if (manualEventId) manualAssociations.push({ filename, title: event.title });
+  const target = agendaArchive.some((archived) => archived.id === event.id) ? archivedImagesByEvent : imagesByEvent;
+  const files = target.get(event.id) || [];
   files.push(filename);
-  imagesByEvent.set(event.id, files);
+  target.set(event.id, files);
 }
 
 await mkdir(outputDirectory, { recursive: true });
@@ -130,15 +141,13 @@ for (const event of agendaEvents) {
     });
   }
   assignments[event.id] = images;
-  if (event.id === 'arjona-2026-ruta-tapa' && filenames.includes('XVII Ruta de la Tapa.jfif')) {
-    manualReview.push('El cartel muestra «XXII Ruta de la Tapa», mientras el título actual de la agenda indica «XVII Ruta de la Tapa». Confirmar el ordinal del evento.');
-  }
 }
 
 const assignmentModule = `// Generado por scripts/sync-agenda-images.mjs a partir de AGENDA.\nexport const agendaImageAssignments = ${JSON.stringify(assignments, null, 2)};\n`;
 await writeFile(path.join(root, 'data', 'agenda-images.js'), assignmentModule, 'utf8');
 
 const eventsWithOwnPhoto = agendaEvents.filter((event) => imagesByEvent.has(event.id));
+const archivedEventsWithOwnPhoto = agendaArchive.filter((event) => archivedImagesByEvent.has(event.id));
 const eventsWithPendingPhoto = agendaEvents.filter((event) => assignments[event.id]?.some((image) => image.originalName === pendingFilename));
 const unmatchedEvents = agendaEvents.filter((event) => !assignments[event.id]).map((event) => event.title);
 const verifiedOn = new Date().toISOString().slice(0, 10);
@@ -151,6 +160,9 @@ const report = [
   '## Eventos con fotografía propia',
   ...(eventsWithOwnPhoto.length ? eventsWithOwnPhoto.flatMap((event) => [`- ${event.title}: ${(imagesByEvent.get(event.id) || []).join(', ')}`]) : ['- Ninguno']),
   '',
+  '## Fotografías de eventos archivados',
+  ...(archivedEventsWithOwnPhoto.length ? archivedEventsWithOwnPhoto.flatMap((event) => [`- ${event.title}: ${(archivedImagesByEvent.get(event.id) || []).join(', ')}`]) : ['- Ninguna']),
+  '',
   '## Eventos con fotografía provisional',
   ...(eventsWithPendingPhoto.length ? eventsWithPendingPhoto.map((event) => `- ${event.title}: \`${pendingFilename}\``) : ['- Ninguno']),
   '',
@@ -162,6 +174,9 @@ const report = [
   '',
   '## Coincidencias ambiguas',
   ...(ambiguousFiles.length ? ambiguousFiles.map((item) => `- \`${item.filename}\`: ${item.events.join(', ')}`) : ['- Ninguna']),
+  '',
+  '## Asociaciones manuales',
+  ...(manualAssociations.length ? manualAssociations.map((item) => `- \`${item.filename}\` → ${item.title}`) : ['- Ninguna']),
   '',
   '## Archivos idénticos',
   ...(duplicateFiles.length ? duplicateFiles.map((files) => `- ${files.map((name) => `\`${name}\``).join(' y ')}`) : ['- Ninguno']),
@@ -176,9 +191,11 @@ await writeFile(path.join(sourceDirectory, 'INFORME-DE-COINCIDENCIAS.md'), `${re
 console.log(JSON.stringify({
   sourceImages: imageFiles.length,
   assignedEvents: Object.keys(assignments).length,
+  archivedEventsWithPhotos: archivedEventsWithOwnPhoto.map((event) => event.title),
   unmatchedEvents,
   unassignedFiles,
   ambiguousFiles,
+  manualAssociations,
   duplicateFiles,
   manualReview
 }, null, 2));
